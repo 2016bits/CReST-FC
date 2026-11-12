@@ -110,6 +110,78 @@ def prepare(args) -> None:
     print(f"Prepared {len(rows)} examples across {args.n_shards} shards", flush=True)
 
 
+def prepare_aligned(args) -> None:
+    """Use E1.1 dev activations with the unchanged E1.2 decoder and donors."""
+    run = Path(args.run_dir)
+    if (run / "manifest.json").exists():
+        raise FileExistsError(f"Run already exists: {run}")
+    source_run = Path(args.source_run).resolve()
+    reference_run = Path(args.reference_run).resolve()
+    source = read_json(source_run / "manifest.json")
+    reference = read_json(reference_run / "manifest.json")
+    if (source["model"] != reference["model"]
+            or source["model_config_sha256"] != reference["model_config_sha256"]
+            or source["dev_source_sha256"] != reference["dev_source_sha256"]
+            or source["n_shards"] != reference["n_shards"]
+            or source["dev_n"] != reference["n_examples"]):
+        raise ValueError("Source and reference runs differ in model, data, or partitioning")
+    if (reference["decoder_prompt"] != DECODER_PROMPT
+            or tuple(reference["candidate_text"]) != CANDIDATE_TEXT):
+        raise ValueError("Reference decoder protocol differs from this implementation")
+    source_rows = read_rows(source_run / "data/dev.jsonl")
+    reference_rows = read_rows(reference_run / "data/dev.jsonl")
+    if len(source_rows) != len(reference_rows):
+        raise ValueError("Dev row counts differ")
+    for index, (left, right) in enumerate(zip(source_rows, reference_rows)):
+        if (left["id"] != right["id"] or left["claim"] != right["claim"]
+                or left["evidence"] != right["evidence"]
+                or left["label"].upper() != right["label"]
+                or right["source_row"] != index):
+            raise ValueError(f"Source/reference row mismatch at {index}")
+    n_shards = source["n_shards"]
+    for shard in range(n_shards):
+        marker = read_json(source_run / "activations" / f"shard{shard}_complete.json")
+        if marker["manifest_sha256"] != sha256(source_run / "manifest.json"):
+            raise ValueError(f"Source shard {shard} marker has wrong manifest")
+        index_rows = read_rows(source_run / "activations" / f"dev_shard{shard}_index.jsonl")
+        expected = [(i, row) for i, row in enumerate(reference_rows) if i % n_shards == shard]
+        if len(index_rows) != len(expected):
+            raise ValueError(f"Source shard {shard} index count differs")
+        if any(item["row"] != i or item["id"] != row["id"]
+               or item["label"].upper() != row["label"]
+               for item, (i, row) in zip(index_rows, expected)):
+            raise ValueError(f"Source shard {shard} index order differs")
+        array = np.load(source_run / "activations" / f"dev_shard{shard}.npy", mmap_mode="r")
+        if array.shape != (len(expected), marker["n_layers"], marker["hidden_size"]):
+            raise ValueError(f"Source shard {shard} activation shape differs")
+    write_rows(run / "data/dev.jsonl", reference_rows)
+    manifest = dict(reference)
+    manifest.update({
+        "experiment": "FEVER_E1_2_aligned_to_E1_1_v1",
+        "encoder_template": source["template"],
+        "encoder_read_position": source["read_position"],
+        "activation_source_run": str(source_run),
+        "activation_source_manifest_sha256": sha256(source_run / "manifest.json"),
+        "reference_run": str(reference_run),
+        "reference_manifest_sha256": sha256(reference_run / "manifest.json"),
+        "previous_encoder_template": reference["encoder_template"],
+        "code_sha256": sha256(Path(__file__)),
+        "row_alignment_verified": True,
+    })
+    write_json(run / "manifest.json", manifest)
+    print(f"Aligned {len(reference_rows)} dev rows and {n_shards} activation shards", flush=True)
+
+
+def activation_context(run: Path, manifest: dict) -> tuple[Path, str]:
+    if "activation_source_run" in manifest:
+        source = Path(manifest["activation_source_run"])
+        expected = manifest["activation_source_manifest_sha256"]
+        if sha256(source / "manifest.json") != expected:
+            raise ValueError("Aligned activation source manifest changed")
+        return source, expected
+    return run, sha256(run / "manifest.json")
+
+
 def _shard_rows(run: Path, shard: int, n_shards: int) -> list[tuple[int, dict]]:
     return [(i, row) for i, row in enumerate(read_rows(run / "data/dev.jsonl")) if i % n_shards == shard]
 
@@ -233,12 +305,14 @@ def evaluate(args) -> None:
     out = run / "evaluation"
     out.mkdir(parents=True, exist_ok=True)
     selected = _shard_rows(run, args.shard, n_shards)
-    metas = [read_json(run / "activations" / f"shard{i}_complete.json") for i in range(n_shards)]
-    if any(m["manifest_sha256"] != sha256(run / "manifest.json") for m in metas):
+    activation_run, activation_manifest_sha = activation_context(run, manifest)
+    metas = [read_json(activation_run / "activations" / f"shard{i}_complete.json") for i in range(n_shards)]
+    if any(m["manifest_sha256"] != activation_manifest_sha for m in metas):
         raise ValueError("Activation manifest mismatch")
     if len({(m["n_layers"], m["hidden_size"]) for m in metas}) != 1:
         raise ValueError("Activation shapes differ")
-    arrays = [np.load(run / "activations" / m["array"], mmap_mode="r") for m in metas]
+    arrays = [np.load(activation_run / "activations" / m.get("array", f"dev_shard{i}.npy"), mmap_mode="r")
+              for i, m in enumerate(metas)]
     if any(len(array) != len(_shard_rows(run, i, n_shards)) for i, array in enumerate(arrays)):
         raise ValueError("Activation row counts differ")
     if not torch.cuda.is_available():
@@ -293,7 +367,10 @@ def summarize(args) -> None:
     rows = read_rows(run / "data/dev.jsonl")
     out = run / "evaluation"
     n_shards = manifest["n_shards"]
-    metas = [read_json(run / "activations" / f"shard{i}_complete.json") for i in range(n_shards)]
+    activation_run, activation_manifest_sha = activation_context(run, manifest)
+    metas = [read_json(activation_run / "activations" / f"shard{i}_complete.json") for i in range(n_shards)]
+    if any(m["manifest_sha256"] != activation_manifest_sha for m in metas):
+        raise ValueError("Activation manifest mismatch")
     n_layers = metas[0]["n_layers"]
     baseline = [item for shard in range(n_shards)
                 for item in read_rows(out / f"baseline_shard{shard}.jsonl")]
@@ -344,7 +421,7 @@ def summarize(args) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "extract", "evaluate", "summarize"):
+    for name in ("prepare", "prepare-aligned", "extract", "evaluate", "summarize"):
         command = sub.add_parser(name)
         command.add_argument("--run-dir", default="outputs/fever_relation_usability")
         if name == "prepare":
@@ -353,11 +430,15 @@ def main() -> None:
             command.add_argument("--n-shards", type=int, default=6)
             command.add_argument("--per-label", type=int, default=0)
             command.add_argument("--seed", type=int, default=42)
+        elif name == "prepare-aligned":
+            command.add_argument("--source-run", default="outputs/fever_relation_layers")
+            command.add_argument("--reference-run", default="outputs/fever_relation_usability")
         elif name in {"extract", "evaluate"}:
             command.add_argument("--shard", type=int, required=True)
             command.add_argument("--batch-size", type=int, default=4 if name == "extract" else 8)
     args = parser.parse_args()
-    {"prepare": prepare, "extract": extract, "evaluate": evaluate, "summarize": summarize}[args.command](args)
+    {"prepare": prepare, "prepare-aligned": prepare_aligned,
+     "extract": extract, "evaluate": evaluate, "summarize": summarize}[args.command](args)
 
 
 if __name__ == "__main__":
