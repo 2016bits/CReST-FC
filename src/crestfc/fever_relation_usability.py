@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score, roc_auc_score
 
 from .fever_relation_layers import DEFAULT_MODEL, ROOT, sha256, write_json, read_json, write_rows, read_rows
 from .modeling import get_transformer_blocks, last_nonpadding, load_model, make_patch_hook, temporary_hook
@@ -323,7 +323,14 @@ def evaluate(args) -> None:
         raise RuntimeError("CUDA required")
     model, tokenizer = load_model(manifest["model"], dtype="bfloat16", device="cuda:0")
     model.eval()
-    prefix = tokenizer(manifest["decoder_prompt"], add_special_tokens=False).input_ids
+    if manifest.get("decoder_format", "plain") == "chat":
+        prefix = tokenizer.apply_chat_template(
+            [{"role": "user", "content": manifest["decoder_prompt"]}],
+            tokenize=True, add_generation_prompt=True)
+    elif manifest.get("decoder_format", "plain") == "plain":
+        prefix = tokenizer(manifest["decoder_prompt"], add_special_tokens=False).input_ids
+    else:
+        raise ValueError(f"Unknown decoder format: {manifest['decoder_format']}")
     candidates = [tokenizer(text, add_special_tokens=False).input_ids for text in manifest["candidate_text"]]
     if not prefix or any(not tokens for tokens in candidates):
         raise ValueError("Empty decoder tokens")
@@ -398,15 +405,20 @@ def summarize(args) -> None:
         own = [item["own_prediction"] for item in items]
         donor = [item["donor_prediction"] for item in items]
         donor_gold = [rows[row["donor_row"]]["label"] for row in rows]
+        own_margin = [item["own_scores"][0] - item["own_scores"][1] for item in items]
+        donor_margin = [item["donor_scores"][0] - item["donor_scores"][1] for item in items]
         records.append({"layer": layer,
                         "own_accuracy": float(accuracy_score(gold, own)),
                         "own_macro_f1": float(f1_score(gold, own, labels=labels, average="macro")),
                         "own_balanced_accuracy": float(balanced_accuracy_score(gold, own)),
+                        "own_margin_auc": float(roc_auc_score([label == labels[0] for label in gold], own_margin)),
                         "donor_label_follow_rate": float(accuracy_score(donor_gold, donor)),
+                        "donor_margin_auc": float(roc_auc_score([label == labels[0] for label in donor_gold], donor_margin)),
                         "donor_original_gold_accuracy": float(accuracy_score(gold, donor)),
                         "own_donor_flip_rate": float(np.mean(np.array(own) != np.array(donor))),
                         "own_confusion_label_order": confusion_matrix(gold, own, labels=labels).tolist()})
     ranked = sorted(records, key=lambda r: (r["own_macro_f1"], r["donor_label_follow_rate"]), reverse=True)
+    auc_ranked = sorted(records, key=lambda r: r["own_margin_auc"], reverse=True)
     with (out / "layer_metrics.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(records[0]))
         writer.writeheader()
@@ -416,6 +428,8 @@ def summarize(args) -> None:
         "label_order": labels,
         "baseline_prediction": base_pred[0], "best_layer": ranked[0]["layer"],
         "best": ranked[0], "ranked_layers": ranked,
+        "best_auc_layer": auc_ranked[0]["layer"], "best_auc": auc_ranked[0],
+        "auc_ranked_layers": auc_ranked,
         "selection_metric": "own_macro_f1", "donor_control": "opposite-label independent sample",
         "interpretation": "Same-layer one-token activation transfer into a fixed decoder question. "
                           "A high own score and donor-label follow rate indicate decoder-usable label information "

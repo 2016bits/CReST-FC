@@ -10,6 +10,8 @@ MODEL_PATH="${MODEL_PATH:-/data/yangjun/.cache/huggingface/models--Qwen--Qwen2.5
 ENCODE_BATCH="${ENCODE_BATCH:-4}"
 DECODE_BATCH="${DECODE_BATCH:-8}"
 PER_LABEL="${PER_LABEL:-0}"
+REUSE_FROM="${REUSE_FROM:-}"
+DECODER_PROTOCOL="${DECODER_PROTOCOL:-raw}"
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
 IFS=',' read -r -a gpus <<< "$GPU_IDS"
@@ -19,9 +21,15 @@ if (( ${#gpus[@]} == 0 )); then
 fi
 mkdir -p "$RUN_DIR/logs"
 if [[ ! -f "$RUN_DIR/manifest.json" ]]; then
-  "$PYTHON_BIN" -m crestfc.hover_relation_usability \
-    --run-dir "$RUN_DIR" --model "$MODEL_PATH" \
-    --n-shards "${#gpus[@]}" --per-label "$PER_LABEL"
+  if [[ -n "$REUSE_FROM" ]]; then
+    "$PYTHON_BIN" -m crestfc.hover_relation_usability \
+      --run-dir "$RUN_DIR" --reuse-from "$REUSE_FROM" \
+      --decoder-protocol "$DECODER_PROTOCOL"
+  else
+    "$PYTHON_BIN" -m crestfc.hover_relation_usability \
+      --run-dir "$RUN_DIR" --model "$MODEL_PATH" \
+      --n-shards "${#gpus[@]}" --per-label "$PER_LABEL"
+  fi
 fi
 manifest_shards="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1]))["n_shards"])' "$RUN_DIR/manifest.json")"
 if (( manifest_shards != ${#gpus[@]} )); then
@@ -29,7 +37,9 @@ if (( manifest_shards != ${#gpus[@]} )); then
   exit 1
 fi
 
-for stage in extract evaluate; do
+stages=(extract evaluate)
+if [[ -n "$REUSE_FROM" ]]; then stages=(evaluate); fi
+for stage in "${stages[@]}"; do
   pids=()
   for shard in "${!gpus[@]}"; do
     gpu="${gpus[$shard]}"

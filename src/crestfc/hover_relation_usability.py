@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -14,6 +15,50 @@ from .fever_relation_usability import RELATION_ANCHOR_TEMPLATE, donor_indices
 LABELS = ("SUPPORTED", "NOT_SUPPORTED")
 DECODER_PROMPT = "请问现有evidence是SUPPORTED claim还是NOT_SUPPORTED claim"
 CANDIDATE_TEXT = (" SUPPORTED", " NOT_SUPPORTED")
+CHAT_QUESTION = "Does the evidence support the claim? Answer with only SUPPORTED or NOT_SUPPORTED."
+CHAT_CANDIDATES = ("SUPPORTED", "NOT_SUPPORTED")
+
+
+def prepare_reuse(args) -> None:
+    """Keep oracle evidence and encoder activations; change only decoder protocol."""
+    run = Path(args.run_dir)
+    if (run / "manifest.json").exists():
+        raise FileExistsError(f"Run already exists: {run}")
+    source_run = Path(args.reuse_from).resolve()
+    source = json.loads((source_run / "manifest.json").read_text())
+    if source.get("dataset") != "HOVER" or args.decoder_protocol != "english_chat":
+        raise ValueError("Only a HoVer source and english_chat decoder are supported")
+    for shard in range(source["n_shards"]):
+        marker = json.loads((source_run / "activations" / f"shard{shard}_complete.json").read_text())
+        if (marker["manifest_sha256"] != sha256(source_run / "manifest.json")
+                or not (source_run / "activations" / marker["array"]).is_file()):
+            raise ValueError(f"Incomplete source activation shard {shard}")
+    pilot = source_run / "prompt_pilot_train.json"
+    if not pilot.is_file():
+        raise FileNotFoundError("Train-only prompt pilot missing")
+    pilot_data = json.loads(pilot.read_text())
+    chosen = pilot_data["variants"]["english_chat"]
+    if chosen["question"] != CHAT_QUESTION or tuple(chosen["candidates"]) != CHAT_CANDIDATES:
+        raise ValueError("Prompt pilot settings differ")
+    (run / "data").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source_run / "data/dev.jsonl", run / "data/dev.jsonl")
+    shutil.copyfile(source_run / "data/evidence_audit.json", run / "data/evidence_audit.json")
+    manifest = dict(source)
+    manifest.update({
+        "experiment": "HOVER_E1_2_english_chat_decoder_v1",
+        "decoder_prompt": CHAT_QUESTION,
+        "decoder_format": "chat",
+        "candidate_text": CHAT_CANDIDATES,
+        "activation_source_run": str(source_run),
+        "activation_source_manifest_sha256": sha256(source_run / "manifest.json"),
+        "reference_run": str(source_run),
+        "reference_manifest_sha256": sha256(source_run / "manifest.json"),
+        "decoder_prompt_selected_on": "HoVer train-only direct-text pilot, 118 examples",
+        "decoder_prompt_pilot_sha256": sha256(pilot),
+        "code_sha256": sha256(Path(__file__)),
+    })
+    write_json(run / "manifest.json", manifest)
+    print(f"Reusing {source['n_examples']} HoVer rows and {source['n_shards']} activation shards", flush=True)
 
 
 def load_pages(connection: sqlite3.Connection, titles: set[str]) -> tuple[dict[str, str], int]:
@@ -129,7 +174,10 @@ def main() -> None:
     parser.add_argument("--n-shards", type=int, default=6)
     parser.add_argument("--per-label", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
-    prepare(parser.parse_args())
+    parser.add_argument("--reuse-from")
+    parser.add_argument("--decoder-protocol", choices=["raw", "english_chat"], default="raw")
+    args = parser.parse_args()
+    prepare_reuse(args) if args.reuse_from else prepare(args)
 
 
 if __name__ == "__main__":

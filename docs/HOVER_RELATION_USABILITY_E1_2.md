@@ -27,6 +27,8 @@ Decoder 只接收 `请问现有evidence是SUPPORTED claim还是NOT_SUPPORTED cla
 
 `evaluation/layer_metrics.csv`、`evaluation/summary.json` 和
 `evaluation/layer_usability.png` 给出全部层的准确率、macro-F1、donor 跟随率
-及排名。`evaluation/selection_uncertainty.json` 用标签置换检验校正 28 层选最大值；
+及排名。另以连续的两个标签对数概率差计算 ROC AUC，展示在
+`evaluation/layer_information_auc.png`；它能显示固定二选一阈值未读出的弱信息。
+`evaluation/selection_uncertainty.json` 用标签置换检验校正 28 层选最大值；
 `manifest.json` 记录模型、原始数据与语料库哈希。开发集结果用于探索性定位，
 仍需独立测试集和固定 claim 的反事实 evidence 对照来确认因果解释。

@@ -9,6 +9,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.stats import rankdata
 
 
 def read_rows(path):
@@ -39,7 +40,7 @@ def main():
     summary = json.loads((run / "evaluation/summary.json").read_text())
     rows = read_rows(run / "data/dev.jsonl")
     y = np.array([row["label"] == positive_label for row in rows], dtype=np.int32)
-    own, donor = [], []
+    own, donor, margins = [], [], []
     for layer in range(len(summary["ranked_layers"])):
         items = [item for shard in range(manifest["n_shards"])
                  for item in read_rows(run / f"evaluation/layer{layer:02d}_shard{shard}.jsonl")]
@@ -48,14 +49,24 @@ def main():
             raise ValueError(f"Layer {layer} rows are incomplete")
         own.append([item["own_prediction"] == positive_label for item in items])
         donor.append([item["donor_prediction"] == positive_label for item in items])
+        margins.append([item["own_scores"][0] - item["own_scores"][1] for item in items])
     own = np.asarray(own, dtype=np.int32)
     donor = np.asarray(donor, dtype=np.int32)
+    ranks = rankdata(np.asarray(margins), axis=1)
+    positives = int(y.sum())
+    negatives = len(y) - positives
+    def auc_for_labels(labels):
+        return ((ranks @ labels - positives * (positives + 1) / 2)
+                / (positives * negatives))
+    observed_auc = auc_for_labels(y)
     best = summary["best_layer"]
     observed = macro_f1(own, y)
     rng = np.random.default_rng(args.seed)
-    null_max = []
+    null_max, null_max_auc = [], []
     for _ in range(args.resamples):
-        null_max.append(float(macro_f1(own, rng.permutation(y)).max()))
+        shuffled = rng.permutation(y)
+        null_max.append(float(macro_f1(own, shuffled).max()))
+        null_max_auc.append(float(auc_for_labels(shuffled).max()))
     bootstrap = []
     for _ in range(args.resamples):
         indices = rng.integers(0, len(y), len(y))
@@ -72,6 +83,11 @@ def main():
         "max_macro_f1_permutation_p": float((1 + np.count_nonzero(np.asarray(null_max) >= observed.max()))
                                              / (args.resamples + 1)),
         "null_max_macro_f1_q95": float(np.quantile(null_max, .95)),
+        "selected_auc_layer": int(np.argmax(observed_auc)),
+        "observed_max_margin_auc": float(observed_auc.max()),
+        "max_auc_permutation_p": float((1 + np.count_nonzero(np.asarray(null_max_auc) >= observed_auc.max()))
+                                       / (args.resamples + 1)),
+        "null_max_auc_q95": float(np.quantile(null_max_auc, .95)),
         "selected_macro_f1_bootstrap_ci95": np.quantile(bootstrap[:, 0], [.025, .975]).tolist(),
         "selected_donor_follow_bootstrap_ci95": np.quantile(bootstrap[:, 1], [.025, .975]).tolist(),
     }
@@ -93,6 +109,21 @@ def main():
     ax.legend(loc="upper left")
     fig.tight_layout()
     fig.savefig(run / "evaluation/layer_usability.png", dpi=180)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    ax.plot(range(len(observed_auc)), observed_auc, marker="o", markersize=3,
+            color="#175a9d")
+    ax.axhline(.5, color="gray", linestyle="--", linewidth=1)
+    best_auc = int(np.argmax(observed_auc))
+    ax.scatter([best_auc], [observed_auc[best_auc]], color="#c93131", s=45, zorder=3)
+    ax.set(xlabel="Qwen2.5-7B transformer block (0-based)",
+           ylabel="Dev ROC AUC of label log-probability margin",
+           title=f"{dataset_name} relation label score information by layer")
+    ax.set_xticks(list(range(0, len(observed_auc), 2)))
+    ax.grid(alpha=.2)
+    fig.tight_layout()
+    fig.savefig(run / "evaluation/layer_information_auc.png", dpi=180)
     plt.close(fig)
     print(json.dumps(report, indent=2))
 
