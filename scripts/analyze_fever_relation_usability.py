@@ -88,7 +88,7 @@ def main():
            title="FEVER relation label usability under same-layer vector transfer")
     ax.set_xticks(layers[::2])
     ax.grid(alpha=.2)
-    ax.legend(loc="lower right")
+    ax.legend(loc="upper left")
     fig.tight_layout()
     fig.savefig(run / "evaluation/layer_usability.png", dpi=180)
     plt.close(fig)
