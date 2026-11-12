@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+PYTHON_BIN="${PYTHON_BIN:-/data/yangjun/.conda/envs/llama/bin/python}"
+RUN_DIR="${RUN_DIR:-outputs/fever_relation_usability}"
+GPU_IDS="${GPU_IDS:-2,3,4,5,6,7}"
+MODEL_PATH="${MODEL_PATH:-/data/yangjun/.cache/huggingface/models--Qwen--Qwen2.5-7B-Instruct/snapshots/bb46c15ee4bb56c5b63245ef50fd7637234d6f75}"
+ENCODE_BATCH="${ENCODE_BATCH:-4}"
+DECODE_BATCH="${DECODE_BATCH:-8}"
+PER_LABEL="${PER_LABEL:-0}"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+
+IFS=',' read -r -a gpus <<< "$GPU_IDS"
+if (( ${#gpus[@]} == 0 )); then
+  echo "GPU_IDS must contain at least one GPU" >&2
+  exit 1
+fi
+mkdir -p "$RUN_DIR/logs"
+if [[ ! -f "$RUN_DIR/manifest.json" ]]; then
+  "$PYTHON_BIN" -m crestfc.fever_relation_usability prepare \
+    --run-dir "$RUN_DIR" --model "$MODEL_PATH" \
+    --n-shards "${#gpus[@]}" --per-label "$PER_LABEL"
+fi
+
+for stage in extract evaluate; do
+  pids=()
+  for shard in "${!gpus[@]}"; do
+    gpu="${gpus[$shard]}"
+    batch="$ENCODE_BATCH"
+    if [[ "$stage" == evaluate ]]; then batch="$DECODE_BATCH"; fi
+    CUDA_VISIBLE_DEVICES="$gpu" "$PYTHON_BIN" -m crestfc.fever_relation_usability "$stage" \
+      --run-dir "$RUN_DIR" --shard "$shard" --batch-size "$batch" \
+      > "$RUN_DIR/logs/${stage}_shard${shard}.log" 2>&1 &
+    pids+=("$!")
+  done
+  failed=0
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  if (( failed )); then
+    echo "$stage failed; inspect $RUN_DIR/logs/" >&2
+    exit 1
+  fi
+done
+
+"$PYTHON_BIN" -m crestfc.fever_relation_usability summarize --run-dir "$RUN_DIR"
