@@ -44,3 +44,18 @@ This identifies where the label is linearly decodable from the chosen token.
 It does not by itself establish that a layer causally computes the relation.
 Dev is used to select the layer, so report its score as exploratory and use an
 independent test set for a final generalization estimate.
+
+## Completed full run
+
+The full run in `outputs/fever_relation_layers/` used 109,809 training examples
+and all 6,666 dev examples. The highest dev macro-F1 was **0.9421 at layer 19**
+(0-based; 20th transformer block), with accuracy 0.9421. The next highest
+layers were 20 (0.9409), 24 (0.9406), 23 (0.9406), and 18 (0.9400). The layer 19
+confusion matrix, with gold rows and predicted columns ordered `refutes`,
+`supports`, is `[[3120, 213], [173, 3160]]`.
+
+The top layers form a plateau. A paired 1,000-resample bootstrap on dev gave
+a layer 19 minus layer 20 macro-F1 difference of 0.0012, with 95% interval
+[-0.0027, 0.0048]. The interval includes zero, so these data do not clearly
+separate the two layers. See `analysis/best_layer_bootstrap.json` for the
+comparisons and `analysis/layer_macro_f1.png` for the curve.
