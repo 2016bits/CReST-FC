@@ -46,3 +46,4 @@ for stage in extract evaluate; do
 done
 
 "$PYTHON_BIN" -m crestfc.fever_relation_usability summarize --run-dir "$RUN_DIR"
+"$PYTHON_BIN" scripts/analyze_fever_relation_usability.py --run-dir "$RUN_DIR"
