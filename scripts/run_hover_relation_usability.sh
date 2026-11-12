@@ -22,6 +22,10 @@ fi
 mkdir -p "$RUN_DIR/logs"
 if [[ ! -f "$RUN_DIR/manifest.json" ]]; then
   if [[ -n "$REUSE_FROM" ]]; then
+    if [[ ! -f "$REUSE_FROM/prompt_pilot_train.json" ]]; then
+      CUDA_VISIBLE_DEVICES="${gpus[0]}" "$PYTHON_BIN" scripts/pilot_hover_decoder_prompts.py \
+        --run-dir "$REUSE_FROM"
+    fi
     "$PYTHON_BIN" -m crestfc.hover_relation_usability \
       --run-dir "$RUN_DIR" --reuse-from "$REUSE_FROM" \
       --decoder-protocol "$DECODER_PROTOCOL"
