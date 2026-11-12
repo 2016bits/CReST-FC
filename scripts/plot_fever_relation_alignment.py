@@ -25,9 +25,8 @@ def main():
     ax.plot(layers, new, marker=".", label="E1.1 aligned encoder prompt")
     ax.axvline(19, color="gray", linestyle=":", linewidth=1,
                label="E1.1 probe best layer (19)")
-    ax.scatter([20], [new[20]], color="#c93131", s=45, zorder=3)
-    ax.annotate(f"Layer 20: {new[20]:.3f}", (20, new[20]), xytext=(-125, 18),
-                textcoords="offset points", arrowprops={"arrowstyle": "->"})
+    ax.scatter([20], [new[20]], color="#c93131", s=45, zorder=3,
+               label=f"Aligned best: layer 20 ({new[20]:.3f})")
     ax.set(xlabel="Qwen2.5-7B transformer block (0-based)",
            ylabel="FEVER dev macro-F1", title="Decoder usability after encoder prompt alignment")
     ax.set_xticks(layers[::2])
