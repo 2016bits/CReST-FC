@@ -47,3 +47,4 @@ fi
 "$PYTHON_BIN" scripts/analyze_fever_relation_usability.py --run-dir "$RUN_DIR"
 "$PYTHON_BIN" scripts/compare_fever_relation_usability.py \
   --reference-run "$REFERENCE_RUN" --aligned-run "$RUN_DIR"
+"$PYTHON_BIN" scripts/plot_fever_relation_alignment.py --run-dir "$RUN_DIR"
