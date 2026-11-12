@@ -1,0 +1,136 @@
+"""Prepare HoVer oracle-evidence dev rows for the frozen layer usability scan."""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+from collections import Counter
+from pathlib import Path
+
+from .fever_relation_layers import DEFAULT_MODEL, ROOT, sha256, write_json, write_rows
+from .fever_relation_usability import RELATION_ANCHOR_TEMPLATE, donor_indices
+
+
+LABELS = ("SUPPORTED", "NOT_SUPPORTED")
+DECODER_PROMPT = "请问现有evidence是SUPPORTED claim还是NOT_SUPPORTED claim"
+CANDIDATE_TEXT = (" SUPPORTED", " NOT_SUPPORTED")
+
+
+def load_pages(connection: sqlite3.Connection, titles: set[str]) -> tuple[dict[str, str], int]:
+    """Use the indexed _0 ID first, then scan once for unusual page IDs."""
+    pages = {}
+    for title in titles:
+        row = connection.execute("SELECT original_title,text FROM documents WHERE id=?",
+                                 (title + "_0",)).fetchone()
+        if row and row[0] == title:
+            pages[title] = row[1]
+    unresolved = titles - set(pages)
+    fallback_count = len(unresolved)
+    if unresolved:
+        for title, text in connection.execute("SELECT original_title,text FROM documents"):
+            if title in unresolved:
+                pages[title] = text
+                unresolved.remove(title)
+            if not unresolved:
+                break
+    if unresolved:
+        raise ValueError(f"Corpus missing {len(unresolved)} required titles: {sorted(unresolved)[:5]}")
+    return pages, fallback_count
+
+
+def prepare(args) -> None:
+    run = Path(args.run_dir)
+    if (run / "manifest.json").exists():
+        raise FileExistsError(f"Run already exists: {run}")
+    source = Path(args.dev).resolve()
+    corpus = Path(args.corpus_db).resolve()
+    model = Path(args.model).resolve()
+    raw = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("Expected HoVer dev JSON list")
+    if {row.get("label") for row in raw} != set(LABELS):
+        raise ValueError("Unexpected HoVer labels")
+    required_titles = {title for row in raw for title, _ in row["supporting_facts"]}
+    with sqlite3.connect(f"file:{corpus}?mode=ro", uri=True) as connection:
+        pages, fallback_count = load_pages(connection, required_titles)
+    lines = {title: text.splitlines() for title, text in pages.items()}
+    selected, rejected = [], []
+    for index, item in enumerate(raw):
+        evidence, issues = [], []
+        for title, sentence_index in item["supporting_facts"]:
+            sentences = lines[title]
+            if (not isinstance(sentence_index, int) or sentence_index < 0
+                    or sentence_index >= len(sentences) or not sentences[sentence_index].strip()):
+                issues.append({"title": title, "sentence_index": sentence_index,
+                               "available_sentences": len(sentences)})
+            else:
+                evidence.append(sentences[sentence_index].strip())
+        if issues:
+            rejected.append({"source_row": index, "id": item["uid"],
+                             "label": item["label"], "issues": issues})
+            continue
+        if not evidence:
+            raise ValueError(f"Empty oracle evidence for {item['uid']}")
+        selected.append({"source_row": index, "id": item["uid"],
+                         "claim": item["claim"], "evidence": " ".join(evidence),
+                         "label": item["label"], "num_hops": item["num_hops"],
+                         "supporting_facts": item["supporting_facts"]})
+    if args.per_label:
+        import random
+        rng = random.Random(args.seed)
+        sampled = []
+        for label in LABELS:
+            options = [row for row in selected if row["label"] == label]
+            rng.shuffle(options)
+            sampled.extend(options[:args.per_label])
+        rng.shuffle(sampled)
+        selected = sampled
+    if len(selected) < args.n_shards * 2 or min(Counter(row["label"] for row in selected).values()) < 2:
+        raise ValueError("Too few examples for the requested shards")
+    for row, donor in zip(selected, donor_indices(selected, args.seed, LABELS)):
+        row["donor_row"] = donor
+    write_rows(run / "data/dev.jsonl", selected)
+    write_json(run / "data/evidence_audit.json", {
+        "raw_n": len(raw), "selected_n": len(selected),
+        "excluded_incomplete_evidence_n": len(rejected), "excluded": rejected,
+        "required_titles": len(required_titles), "fallback_title_count": fallback_count,
+        "evidence_source": "supporting_facts sentence indices in local HotpotQA corpus",
+    })
+    write_json(run / "manifest.json", {
+        "experiment": "HOVER_E1_2_same_layer_transfer_v1", "dataset": "HOVER",
+        "model": str(model), "model_config_sha256": sha256(model / "config.json"),
+        "dev_source": str(source), "dev_source_sha256": sha256(source),
+        "corpus_db": str(corpus), "corpus_db_sha256": sha256(corpus),
+        "encoder_template": RELATION_ANCHOR_TEMPLATE,
+        "decoder_prompt": DECODER_PROMPT, "candidate_text": CANDIDATE_TEXT,
+        "labels": LABELS, "label_semantics": "SUPPORTED vs NOT_SUPPORTED (not FEVER REFUTES)",
+        "encoder_read_position": "final_nonpadding_token_block_output",
+        "decoder_write_position": "final_question_token_block_output",
+        "layer_indexing": "0-based transformer blocks; embedding excluded",
+        "tokenizer_add_special_tokens": False,
+        "score": "sum of candidate token log probabilities",
+        "decoder_rule": "argmax of two candidate log probabilities",
+        "controls": ["no_patch", "opposite_label_donor"],
+        "seed": args.seed, "per_label": args.per_label, "n_shards": args.n_shards,
+        "n_examples": len(selected), "label_counts": dict(Counter(row["label"] for row in selected)),
+        "excluded_incomplete_evidence_n": len(rejected),
+        "code_sha256": sha256(Path(__file__)),
+    })
+    print(f"Prepared HoVer dev: {len(selected)} complete-evidence rows, "
+          f"excluded {len(rejected)} incomplete rows", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", default="outputs/hover_relation_usability")
+    parser.add_argument("--dev", default=str(ROOT / "data/HOVER/data/raw/hover_dev_release_v1.1.json"))
+    parser.add_argument("--corpus-db", default=str(ROOT / "data/HOVER/corpus/hotpotqa_corpus.db"))
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--n-shards", type=int, default=6)
+    parser.add_argument("--per-label", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    prepare(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

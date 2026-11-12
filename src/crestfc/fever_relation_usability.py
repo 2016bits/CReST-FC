@@ -23,12 +23,13 @@ from .modeling import get_transformer_blocks, last_nonpadding, load_model, make_
 
 LABELS = ("SUPPORTS", "REFUTES")
 ENCODER_TEMPLATE = "claim: {claim}, evidence: {evidence}"
+RELATION_ANCHOR_TEMPLATE = "Claim: {claim}\nEvidence: {evidence}\nRelation:"
 DECODER_PROMPT = "请问现有evidence是SUPPORTS claim还是REFUTES claim"
 CANDIDATE_TEXT = (" SUPPORTS", " REFUTES")
 
 
-def encoder_prompt(row: dict) -> str:
-    return ENCODER_TEMPLATE.format(claim=row["claim"], evidence=row["evidence"])
+def encoder_prompt(row: dict, template: str = ENCODER_TEMPLATE) -> str:
+    return template.format(claim=row["claim"], evidence=row["evidence"])
 
 
 def select_rows(path: Path, per_label: int, seed: int) -> list[dict]:
@@ -54,13 +55,13 @@ def select_rows(path: Path, per_label: int, seed: int) -> list[dict]:
     return rows
 
 
-def donor_indices(rows: list[dict], seed: int) -> list[int]:
+def donor_indices(rows: list[dict], seed: int, labels: tuple[str, str] = LABELS) -> list[int]:
     """Deterministically pick an opposite-label donor with a different claim."""
     rng = random.Random(seed)
-    by_label = {label: [i for i, row in enumerate(rows) if row["label"] == label] for label in LABELS}
+    by_label = {label: [i for i, row in enumerate(rows) if row["label"] == label] for label in labels}
     donors = []
     for row in rows:
-        other = "REFUTES" if row["label"] == "SUPPORTS" else "SUPPORTS"
+        other = labels[1] if row["label"] == labels[0] else labels[0]
         candidates = by_label[other]
         if not candidates:
             raise ValueError("Both labels are required for donor controls")
@@ -218,7 +219,7 @@ def extract(args) -> None:
     max_tokens = 0
     for start in range(0, len(selected), args.batch_size):
         batch = selected[start:start + args.batch_size]
-        encoded = tokenizer([encoder_prompt(row) for _, row in batch],
+        encoded = tokenizer([encoder_prompt(row, manifest["encoder_template"]) for _, row in batch],
                             add_special_tokens=False, padding=True,
                             truncation=False, return_tensors="pt")
         max_tokens = max(max_tokens, int(encoded["attention_mask"].sum(1).max().item()))
@@ -299,6 +300,9 @@ def score_batch(model, prefix_ids: list[int], candidate_ids: list[list[int]],
 def evaluate(args) -> None:
     run = Path(args.run_dir)
     manifest = read_json(run / "manifest.json")
+    labels = tuple(manifest["labels"])
+    if len(labels) != 2:
+        raise ValueError("Expected two decoder labels")
     n_shards = manifest["n_shards"]
     if not 0 <= args.shard < n_shards:
         raise ValueError("Invalid shard")
@@ -330,7 +334,7 @@ def evaluate(args) -> None:
     if not base_path.exists():
         base = score_batch(model, prefix, candidates)[0]
         write_rows(base_path, [{"row": index, "id": row["id"], "gold": row["label"],
-                                "scores": base.tolist(), "predicted": LABELS[int(np.argmax(base))]}
+                                "scores": base.tolist(), "predicted": labels[int(np.argmax(base))]}
                                for index, row in selected])
     for layer in range(n_layers):
         target = out / f"layer{layer:02d}_shard{args.shard}.jsonl"
@@ -352,9 +356,9 @@ def evaluate(args) -> None:
             for (index, row), scores, control in zip(batch, own_scores, donor_scores):
                 records.append({"row": index, "id": row["id"], "gold": row["label"],
                                 "donor_row": row["donor_row"],
-                                "own_scores": scores.tolist(), "own_prediction": LABELS[int(np.argmax(scores))],
+                                "own_scores": scores.tolist(), "own_prediction": labels[int(np.argmax(scores))],
                                 "donor_scores": control.tolist(),
-                                "donor_prediction": LABELS[int(np.argmax(control))]})
+                                "donor_prediction": labels[int(np.argmax(control))]})
         temporary = target.with_suffix(".partial")
         write_rows(temporary, records)
         temporary.replace(target)
@@ -364,6 +368,7 @@ def evaluate(args) -> None:
 def summarize(args) -> None:
     run = Path(args.run_dir)
     manifest = read_json(run / "manifest.json")
+    labels = tuple(manifest["labels"])
     rows = read_rows(run / "data/dev.jsonl")
     out = run / "evaluation"
     n_shards = manifest["n_shards"]
@@ -395,12 +400,12 @@ def summarize(args) -> None:
         donor_gold = [rows[row["donor_row"]]["label"] for row in rows]
         records.append({"layer": layer,
                         "own_accuracy": float(accuracy_score(gold, own)),
-                        "own_macro_f1": float(f1_score(gold, own, labels=LABELS, average="macro")),
+                        "own_macro_f1": float(f1_score(gold, own, labels=labels, average="macro")),
                         "own_balanced_accuracy": float(balanced_accuracy_score(gold, own)),
                         "donor_label_follow_rate": float(accuracy_score(donor_gold, donor)),
                         "donor_original_gold_accuracy": float(accuracy_score(gold, donor)),
                         "own_donor_flip_rate": float(np.mean(np.array(own) != np.array(donor))),
-                        "own_confusion_supports_refutes": confusion_matrix(gold, own, labels=LABELS).tolist()})
+                        "own_confusion_label_order": confusion_matrix(gold, own, labels=labels).tolist()})
     ranked = sorted(records, key=lambda r: (r["own_macro_f1"], r["donor_label_follow_rate"]), reverse=True)
     with (out / "layer_metrics.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(records[0]))
@@ -408,6 +413,7 @@ def summarize(args) -> None:
         writer.writerows(records)
     write_json(out / "summary.json", {
         "n_examples": len(rows), "baseline_accuracy": float(base_acc),
+        "label_order": labels,
         "baseline_prediction": base_pred[0], "best_layer": ranked[0]["layer"],
         "best": ranked[0], "ranked_layers": ranked,
         "selection_metric": "own_macro_f1", "donor_control": "opposite-label independent sample",

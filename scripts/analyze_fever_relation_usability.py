@@ -34,9 +34,11 @@ def main():
     args = parser.parse_args()
     run = Path(args.run_dir)
     manifest = json.loads((run / "manifest.json").read_text())
+    positive_label = manifest["labels"][0]
+    dataset_name = manifest.get("dataset", "FEVER")
     summary = json.loads((run / "evaluation/summary.json").read_text())
     rows = read_rows(run / "data/dev.jsonl")
-    y = np.array([row["label"] == "SUPPORTS" for row in rows], dtype=np.int32)
+    y = np.array([row["label"] == positive_label for row in rows], dtype=np.int32)
     own, donor = [], []
     for layer in range(len(summary["ranked_layers"])):
         items = [item for shard in range(manifest["n_shards"])
@@ -44,8 +46,8 @@ def main():
         items.sort(key=lambda item: item["row"])
         if len(items) != len(rows) or [item["row"] for item in items] != list(range(len(rows))):
             raise ValueError(f"Layer {layer} rows are incomplete")
-        own.append([item["own_prediction"] == "SUPPORTS" for item in items])
-        donor.append([item["donor_prediction"] == "SUPPORTS" for item in items])
+        own.append([item["own_prediction"] == positive_label for item in items])
+        donor.append([item["donor_prediction"] == positive_label for item in items])
     own = np.asarray(own, dtype=np.int32)
     donor = np.asarray(donor, dtype=np.int32)
     best = summary["best_layer"]
@@ -85,7 +87,7 @@ def main():
     ax.axhline(.5, color="gray", linestyle="--", linewidth=1, label="Balanced chance level")
     ax.scatter([best], [summary["best"]["own_macro_f1"]], color="#c93131", zorder=3)
     ax.set(xlabel="Qwen2.5-7B transformer block (0-based)", ylabel="Dev score",
-           title="FEVER relation label usability under same-layer vector transfer")
+           title=f"{dataset_name} relation label usability under same-layer vector transfer")
     ax.set_xticks(layers[::2])
     ax.grid(alpha=.2)
     ax.legend(loc="upper left")
