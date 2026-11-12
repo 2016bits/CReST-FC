@@ -31,6 +31,8 @@ activations. Dev macro-F1 selects the layer. The output directory contains:
 - `analysis/layer_metrics.csv`: dev accuracy, balanced accuracy, macro-F1,
   and confusion matrix for every layer.
 - `analysis/summary.json`: ranked layers and the best layer.
+- `analysis/layer_macro_f1.png`: plot created with
+  `python scripts/plot_fever_relation_layers.py` after fitting.
 - `analysis/dev_predictions_layerXX.jsonl`: gold and predicted labels.
 
 The previous TF-IDF classifier in `outputs/fever_linear_classifier` cannot be
