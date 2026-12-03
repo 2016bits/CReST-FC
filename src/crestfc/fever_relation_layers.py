@@ -1,4 +1,4 @@
-"""Frozen Qwen2.5-7B layer probes for the exact Claim/Evidence/Relation template.
+"""Frozen Qwen2.5-7B layer probes with configurable claim/evidence templates.
 
 Usage: PYTHONPATH=src python -m crestfc.fever_relation_layers {prepare,extract,fit}
 """
@@ -44,26 +44,27 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def prompt(row: dict) -> str:
-    return TEMPLATE.format(claim=row["claim"], evidence=row["evidence"])
+def prompt(row: dict, template: str = TEMPLATE) -> str:
+    return template.format(claim=row["claim"], evidence=row["evidence"])
 
 
-def rows_from_source(path: Path, cap_per_label: int, seed: int) -> list[dict]:
+def rows_from_source(path: Path, cap_per_label: int, seed: int,
+                     labels: tuple[str, str] = LABELS, evidence_key: str = "evidence") -> list[dict]:
     source = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(source, list):
         raise ValueError(f"Expected a JSON list: {path}")
     rows = []
     for index, item in enumerate(source):
-        if item.get("label") not in LABELS:
+        if item.get("label") not in labels:
             raise ValueError(f"Unknown label at {path}:{index}: {item.get('label')}")
-        if not isinstance(item.get("claim"), str) or not isinstance(item.get("evidence"), str):
+        if not isinstance(item.get("claim"), str) or not isinstance(item.get(evidence_key), str):
             raise ValueError(f"Claim and evidence must be strings at {path}:{index}")
         rows.append({"id": item.get("id", index), "claim": item["claim"],
-                     "evidence": item["evidence"], "label": item["label"]})
+                     "evidence": item[evidence_key], "label": item["label"]})
     if cap_per_label:
         rng = random.Random(seed)
         selected = []
-        for label in LABELS:
+        for label in labels:
             candidates = [row for row in rows if row["label"] == label]
             rng.shuffle(candidates)
             selected.extend(candidates[:cap_per_label])
@@ -89,8 +90,13 @@ def prepare(args) -> None:
     if (run / "manifest.json").exists():
         raise FileExistsError(f"Run already prepared: {run}. Choose a new --run-dir.")
     train_source, dev_source = Path(args.train), Path(args.dev)
-    train = rows_from_source(train_source, args.train_per_label, args.seed)
-    dev = rows_from_source(dev_source, args.dev_per_label, args.seed)
+    labels = tuple(args.labels)
+    if len(set(labels)) != 2:
+        raise ValueError("Probe requires two distinct labels")
+    if args.template.count("{claim}") != 1 or args.template.count("{evidence}") != 1:
+        raise ValueError("Template must contain one claim and one evidence placeholder")
+    train = rows_from_source(train_source, args.train_per_label, args.seed, labels, args.evidence_key)
+    dev = rows_from_source(dev_source, args.dev_per_label, args.seed, labels, args.evidence_key)
     # A claim appearing in both splits can leak its label into the probe.
     dev_claims = {row["claim"].strip().casefold() for row in dev}
     before = len(train)
@@ -105,9 +111,10 @@ def prepare(args) -> None:
         "model": str(Path(args.model).resolve()), "model_config_sha256": sha256(Path(args.model) / "config.json"),
         "train_source": str(train_source.resolve()), "train_source_sha256": sha256(train_source),
         "dev_source": str(dev_source.resolve()), "dev_source_sha256": sha256(dev_source),
-        "template": TEMPLATE, "tokenizer_add_special_tokens": False,
+        "dataset": args.dataset, "template": args.template, "evidence_key": args.evidence_key,
+        "tokenizer_add_special_tokens": False,
         "read_position": "final_nonpadding_token", "layer_indexing": "0-based transformer blocks (embedding excluded)",
-        "labels": LABELS, "seed": args.seed, "n_shards": args.n_shards,
+        "labels": labels, "seed": args.seed, "n_shards": args.n_shards,
         "train_n": len(train), "dev_n": len(dev),
         "train_labels": dict(Counter(row["label"] for row in train)),
         "dev_labels": dict(Counter(row["label"] for row in dev)),
@@ -157,7 +164,7 @@ def extract(args) -> None:
                                           shape=(len(selected), n_layers, hidden))
         for start in range(0, len(selected), args.batch_size):
             batch = selected[start:start + args.batch_size]
-            encoded = tokenizer([prompt(row) for _, row in batch], add_special_tokens=False,
+            encoded = tokenizer([prompt(row, manifest["template"]) for _, row in batch], add_special_tokens=False,
                                 padding=True, truncation=False, return_tensors="pt")
             tokens = int(encoded["attention_mask"].sum(1).max().item())
             max_tokens = max(max_tokens, tokens)
@@ -207,6 +214,7 @@ def load_layer(run: Path, split: str, layer: int, n_shards: int):
 def fit(args) -> None:
     run = Path(args.run_dir)
     manifest = read_json(run / "manifest.json")
+    labels = tuple(manifest["labels"])
     n_shards = manifest["n_shards"]
     meta = [read_json(run / "activations" / f"shard{i}_complete.json") for i in range(n_shards)]
     if any(m["manifest_sha256"] != sha256(run / "manifest.json") for m in meta):
@@ -216,36 +224,57 @@ def fit(args) -> None:
     n_layers = meta[0]["n_layers"]
     expected_dev = read_rows(run / "data/dev.jsonl")
     expected_train = read_rows(run / "data/train.jsonl")
+    cached = {}
+    if args.cache_activations_in_ram:
+        for split in ("train", "dev"):
+            arrays = []
+            index = []
+            for shard in range(n_shards):
+                path = run / "activations"
+                values = np.load(path / f"{split}_shard{shard}.npy")
+                rows = read_rows(path / f"{split}_shard{shard}_index.jsonl")
+                if values.shape != (len(rows), n_layers, meta[0]["hidden_size"]):
+                    raise ValueError(f"Activation/index shape mismatch: {split} shard {shard}")
+                arrays.append(values)
+                index.extend(rows)
+                print(f"Cached {split} shard={shard} shape={values.shape}", flush=True)
+            cached[split] = (arrays, index)
     out = run / "analysis"
     probes = out / "probes"
     probes.mkdir(parents=True, exist_ok=True)
     metrics = []
     for layer in range(n_layers):
-        x_train, train_index = load_layer(run, "train", layer, n_shards)
-        x_dev, dev_index = load_layer(run, "dev", layer, n_shards)
+        if cached:
+            train_arrays, train_index = cached["train"]
+            dev_arrays, dev_index = cached["dev"]
+            x_train = np.concatenate([array[:, layer, :] for array in train_arrays])
+            x_dev = np.concatenate([array[:, layer, :] for array in dev_arrays])
+        else:
+            x_train, train_index = load_layer(run, "train", layer, n_shards)
+            x_dev, dev_index = load_layer(run, "dev", layer, n_shards)
         for split, index, expected in (("train", train_index, expected_train), ("dev", dev_index, expected_dev)):
             if len(index) != len(expected) or len({r["row"] for r in index}) != len(expected):
                 raise ValueError(f"Incomplete or duplicated {split} row indexes")
             if any(r["label"] != expected[r["row"]]["label"] or r["id"] != expected[r["row"]]["id"] for r in index):
                 raise ValueError(f"{split} index differs from prepared source")
-        y_train = np.array([LABELS.index(row["label"]) for row in train_index], dtype=np.int64)
-        y_dev = np.array([LABELS.index(row["label"]) for row in dev_index], dtype=np.int64)
+        y_train = np.array([labels.index(row["label"]) for row in train_index], dtype=np.int64)
+        y_dev = np.array([labels.index(row["label"]) for row in dev_index], dtype=np.int64)
         pred, score, parameters = fit_probe(x_train, y_train, x_dev, y_dev, manifest["seed"],
                                             args.probe_device, return_parameters=True)
         checkpoint = probes / f"layer{layer:02d}.npz"
         np.savez_compressed(checkpoint, mean=parameters["mean"], scale=parameters["scale"],
                             coef=parameters["coef"], intercept=parameters["intercept"],
-                            metadata=json.dumps({"layer": layer, "labels": LABELS,
+                            metadata=json.dumps({"layer": layer, "labels": labels,
                                                  "manifest_sha256": sha256(run / "manifest.json"),
                                                  "method": "balanced logistic regression C=0.1",
                                                  "read_position": manifest["read_position"]}))
         record = {"layer": layer, **score,
                   "n_train": len(train_index), "n_dev": len(dev_index),
-                  "confusion_refutes_supports": confusion_matrix(y_dev, pred, labels=[0, 1]).tolist()}
+                  "confusion_label_order": confusion_matrix(y_dev, pred, labels=[0, 1]).tolist()}
         metrics.append(record)
         write_rows(out / f"dev_predictions_layer{layer:02d}.jsonl",
                    [{"row": item["row"], "id": item["id"], "gold": item["label"],
-                     "predicted": LABELS[int(p)]} for item, p in zip(dev_index, pred)])
+                     "predicted": labels[int(p)]} for item, p in zip(dev_index, pred)])
         write_json(out / "progress.json", {"completed_layers": len(metrics), "metrics": metrics})
         print(f"layer={layer:02d} dev_macro_f1={score['macro_f1']:.4f} accuracy={score['accuracy']:.4f}", flush=True)
         del x_train, x_dev
@@ -274,11 +303,16 @@ def main() -> None:
             command.add_argument("--train-per-label", type=int, default=0)
             command.add_argument("--dev-per-label", type=int, default=0)
             command.add_argument("--seed", type=int, default=42)
+            command.add_argument("--dataset", default="FEVER")
+            command.add_argument("--labels", nargs=2, default=LABELS)
+            command.add_argument("--template", default=TEMPLATE)
+            command.add_argument("--evidence-key", default="evidence")
         elif name == "extract":
             command.add_argument("--shard", type=int, required=True)
             command.add_argument("--batch-size", type=int, default=4)
         else:
             command.add_argument("--probe-device", default="cuda:0")
+            command.add_argument("--cache-activations-in-ram", action="store_true")
     args = parser.parse_args()
     {"prepare": prepare, "extract": extract, "fit": fit}[args.command](args)
 

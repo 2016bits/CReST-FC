@@ -14,11 +14,16 @@ import matplotlib.pyplot as plt
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", default="outputs/fever_relation_layers")
+    parser.add_argument("--refined", action="store_true",
+                        help="Plot the continued-optimization probe results")
     args = parser.parse_args()
     analysis = Path(args.run_dir) / "analysis"
-    with (analysis / "layer_metrics.csv").open(newline="") as stream:
+    manifest = json.loads((Path(args.run_dir) / "manifest.json").read_text())
+    dataset = manifest.get("dataset", "FEVER")
+    prefix = "refined_" if args.refined else ""
+    with (analysis / f"{prefix}layer_metrics.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
-    summary = json.loads((analysis / "summary.json").read_text())
+    summary = json.loads((analysis / f"{prefix}summary.json").read_text())
     layers = [int(row["layer"]) for row in rows]
     scores = [float(row["macro_f1"]) for row in rows]
     best = summary["best"]
@@ -28,12 +33,12 @@ def main():
     ax.annotate(f"Best: layer {best['layer']} ({best['macro_f1']:.3f})",
                 (best["layer"], best["macro_f1"]), xytext=(-155, -32),
                 textcoords="offset points", arrowprops={"arrowstyle": "->", "color": "#444"})
-    ax.set(xlabel="Qwen2.5-7B transformer block (0-based)", ylabel="FEVER dev macro-F1",
-           title="Linear decodability of claim–evidence relation")
+    ax.set(xlabel="Qwen2.5-7B transformer block (0-based)", ylabel=f"{dataset} dev macro-F1",
+           title=f"{dataset} linear decodability of claim–evidence relation")
     ax.set_xticks(layers[::2])
     ax.grid(alpha=0.25)
     fig.tight_layout()
-    fig.savefig(analysis / "layer_macro_f1.png", dpi=180)
+    fig.savefig(analysis / f"{prefix}layer_macro_f1.png", dpi=180)
     plt.close(fig)
 
 
