@@ -1,14 +1,55 @@
-# Local datasets and generated experiment artifacts
-/data/
-/outputs/
-/checkpoints/
-/runs/
-/wandb/
-/mlruns/
-/lightning_logs/
-/tensorboard/
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 
-# Large model, array, and archive files kept outside the directories above
+# Environments and local configuration
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Machine-learning experiment output
+/data/
+data/EXFEVER
+data/FEVEROUS
+data/FEVER
+data/HOVER
+data/PolitiHop
+data/PolitiHopEGR
+data/VitaminC
+checkpoints/
+outputs/
+runs/
+wandb/
+mlruns/
+lightning_logs/
+tensorboard/
 *.ckpt
 *.pth
 *.pt
@@ -25,11 +66,37 @@
 *.zip
 *.7z
 
-# Local tooling files
-/.vscode/
-/.pytest_cache/
-__pycache__/
-*.py[cod]
-.venv/
-.env
-.env.*
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*.bak
+.cache/
+tmp/
+temp/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.code-workspace
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local credentials and keys
+*.pem
+*.key
+credentials.json
+secrets.json
+
+
+# Generated research artifacts
+data/raw/
+data/interim/
+data/processed/
+data/audits/
+outputs/
